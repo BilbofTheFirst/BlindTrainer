@@ -188,6 +188,40 @@
         background: #374151;
         color: #e5e7eb;
     }
+
+    /* --- SAUVEGARDE / MESSAGES --- */
+
+    .sync-status {
+        font-size: 0.8rem;
+        color: #9ca3af;
+        margin: -4px 0 8px;
+    }
+    .sync-status.synced { color: #86efac; }
+    .sync-status.offline,
+    .sync-status.scope { color: #fdba74; }
+    .sync-status.scope { text-decoration: underline; cursor: pointer; }
+
+    .emoji { font-size: 3rem; }
+    .done-message { font-size: 1.3rem; font-weight: 600; margin-top: 8px; }
+
+    .toast {
+        position: fixed;
+        left: 50%;
+        bottom: 80px;
+        transform: translateX(-50%);
+        background: #374151;
+        color: #e5e7eb;
+        padding: 10px 16px;
+        border-radius: 12px;
+        font-size: 0.95rem;
+        max-width: 90vw;
+        text-align: center;
+        opacity: 0;
+        transition: opacity .3s;
+        pointer-events: none;
+        z-index: 1000;
+    }
+    .toast.show { opacity: 1; }
 </style>
 
 </head>
@@ -199,6 +233,7 @@
     <!-- PANEL PLAYLIST -->
     <div class="card">
         <div id="spotify-status" style="margin-bottom:8px;font-size:0.9rem;"></div>
+        <div id="sync-status" class="sync-status"></div>
 
         <div class="playlist-row" id="spotify-actions">
             <!-- select + bouton charger -->
@@ -228,6 +263,10 @@
     </div>
 </div>
 
+<div id="toast" class="toast"></div>
+
+<!-- Sauvegarde partagée avec BlindTrainer PC (fichier identique dans les deux projets) -->
+<script src="bt-sync.js?v=2"></script>
 <!-- SDK SPOTIFY -->
 <script src="https://sdk.scdn.co/spotify-player.js"></script>
 <script>
@@ -236,6 +275,7 @@
 --------------------------------*/
 const clientId = "f2f3de9d08c74a71a97d8250b1864204";
 const redirectUri = "https://bilbofthefirst.github.io/BlindTrainer/";
+const API = "https://api.spotify.com/v1";
 
 const spotifyScopes = [
     "streaming",
@@ -244,41 +284,50 @@ const spotifyScopes = [
     "user-modify-playback-state",
     "user-read-playback-state",
     "playlist-read-private",
-    "playlist-read-collaborative"
+    "playlist-read-collaborative",
+    "playlist-modify-private",   // sauvegarde partagée avec le PC (playlist « BlindTrainer · Maîtrisés »)
+    "playlist-modify-public"
 ].join(" ");
 
 /* ------------------------------
    STATE
 --------------------------------*/
-let allTracks = [];
-let remainingTracks = [];
+let allTracks = [];             // titres de la playlist chargée
 let currentTrack = null;
 let currentPlaylistName = "Aucune playlist chargée";
 let currentPlaylistId = null;
 let showAnswer = false;
+let loadingMsg = "";            // pendant un chargement
+let errorMsg = "";              // un chargement raté ne touche JAMAIS à la progression
 
-let accessToken = null;
 let spotifyUser = null;
 let spotifyPlaylists = [];
+let spotifyError = "";
 
 let spotifyPlayer = null;
 let spotifyDeviceId = null;
 let isPlaying = false;
 
-/* --- persistance de la progression --- */
-const STORAGE_KEY = "blindtrainer_progress_v1";
-let lastSavedPlaylistId = null; // <-- utilisé pour pré-sélectionner
+// Progression : titres « maîtrisés », sauvegardés dans ton Spotify et partagés avec le PC.
+let sync = null;
+
+const OLD_PROGRESS_KEY = "blindtrainer_progress_v1"; // ancienne sauvegarde (un seul emplacement)
+const LAST_KEY = "blindtrainer_last_playlist";
+const AUTH_KEY = "blindtrainer_auth_v2";
+const PKCE_KEY = "blindtrainer_pkce";
 
 /* ------------------------------
    DOM ELEMENTS
 --------------------------------*/
 const trackArea   = document.getElementById("track-area");
 const progressEl  = document.getElementById("progress");
+const syncEl      = document.getElementById("sync-status");
 const btnShow     = document.getElementById("show-answer");
 const btnOK       = document.getElementById("btn-ok");
 const btnKO       = document.getElementById("btn-ko");
 const btnPlayTgl  = document.getElementById("btn-play-toggle");
 const btnReset    = document.getElementById("btn-reset");
+const toastEl     = document.getElementById("toast");
 
 /* ------------------------------
    UTILS
@@ -298,100 +347,167 @@ function base64encode(buf) {
         .replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
 
-function saveToken(token, expiresIn) {
-    accessToken = token;
-    localStorage.setItem("spotify_access_token", token);
-    localStorage.setItem("spotify_exp", Date.now() + expiresIn * 1000);
-}
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function loadToken() {
-    const t = localStorage.getItem("spotify_access_token");
-    const exp = localStorage.getItem("spotify_exp");
-    if (!t || !exp || Date.now() > exp) return null;
-    accessToken = t;
-    return t;
+function toast(msg, ms = 4000) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastEl._t);
+    toastEl._t = setTimeout(() => toastEl.classList.remove("show"), ms);
 }
 
 /* ------------------------------
-   SAUVEGARDE DE LA PROGRESSION
+   CONNEXION SPOTIFY (PKCE + renouvellement automatique :
+   plus besoin de se reconnecter toutes les heures)
 --------------------------------*/
-function saveProgress() {
-    try {
-        if (!currentPlaylistId || !allTracks.length) {
-            localStorage.removeItem(STORAGE_KEY);
-            lastSavedPlaylistId = null;
-            return;
-        }
-        const state = {
-            playlistId: currentPlaylistId,
-            playlistName: currentPlaylistName,
-            remainingTrackIds: remainingTracks.map(t => t.id),
-            savedAt: Date.now()
-        };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        lastSavedPlaylistId = currentPlaylistId; // garder en mémoire
-    } catch (e) {
-        console.warn("Impossible de sauvegarder la progression", e);
-    }
+let auth = readAuth();
+function readAuth() { try { return JSON.parse(localStorage.getItem(AUTH_KEY)); } catch { return null; } }
+function writeAuth(a) {
+    auth = a;
+    if (a) localStorage.setItem(AUTH_KEY, JSON.stringify(a));
+    else localStorage.removeItem(AUTH_KEY);
 }
 
-function loadLastProgressMeta() {
-    try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return;
-        const state = JSON.parse(raw);
-        if (state && state.playlistId) {
-            lastSavedPlaylistId = state.playlistId;
-        }
-    } catch {
-        lastSavedPlaylistId = null;
+async function tokenRequest(params) {
+    const r = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(params)
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+        const e = new Error(j.error_description || j.error || "HTTP " + r.status);
+        e.code = j.error;
+        e.status = r.status;
+        throw e;
     }
+    return j;
+}
+
+function authLost() {
+    writeAuth(null);
+    renderSpotifyArea();
+    const e = new Error("Connexion Spotify à refaire");
+    e.status = 401;
+    e.authLost = true;
+    return e;
+}
+
+let refreshing = null;
+async function getToken() {
+    if (!auth) throw authLost();
+    if (auth.access && auth.expiresAt - Date.now() > 60000) return auth.access;
+    if (!auth.refresh) throw authLost();
+    if (!refreshing) {
+        refreshing = (async () => {
+            try {
+                const d = await tokenRequest({ grant_type: "refresh_token", refresh_token: auth.refresh, client_id: clientId });
+                writeAuth({ ...auth, access: d.access_token, refresh: d.refresh_token || auth.refresh, expiresAt: Date.now() + d.expires_in * 1000 });
+                return auth.access;
+            } catch (e) {
+                if (e.code === "invalid_grant" || e.status === 400 || e.status === 401) throw authLost();
+                throw e; // coupure réseau : on réessaiera plus tard
+            } finally {
+                refreshing = null;
+            }
+        })();
+    }
+    return refreshing;
+}
+
+/** Appel à l'API Spotify. Réessaie après un 401 (jeton renouvelé) ou un 429 (trop de requêtes). */
+async function api(method, path, body, attempt = 0) {
+    const url = path.startsWith("http") ? path : API + path;
+    const token = await getToken();
+    const r = await fetch(url, {
+        method,
+        headers: { "Authorization": "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined
+    });
+    if (r.status === 401 && attempt === 0 && auth) {
+        auth.expiresAt = 0;
+        return api(method, path, body, 1);
+    }
+    if (r.status === 429 && attempt < 3) {
+        await sleep(Math.min(20, Number(r.headers.get("Retry-After")) || 2 + attempt * 2) * 1000);
+        return api(method, path, body, attempt + 1);
+    }
+    const text = await r.text();
+    let j = null;
+    try { j = text ? JSON.parse(text) : null; } catch { /* réponse non JSON */ }
+    if (!r.ok) {
+        const e = new Error(j?.error?.message || r.statusText || "HTTP " + r.status);
+        e.status = r.status;
+        throw e;
+    }
+    return j;
+}
+
+async function loginSpotify() {
+    const verifier = generateRandomString(64);
+    const state = generateRandomString(16);
+    localStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state }));
+
+    const params = new URLSearchParams({
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge_method: "S256",
+        code_challenge: base64encode(await sha256(verifier)),
+        scope: spotifyScopes,
+        state
+    });
+    window.location.href = "https://accounts.spotify.com/authorize?" + params.toString();
+}
+
+async function exchangeToken(code, state) {
+    let pk = null;
+    try { pk = JSON.parse(localStorage.getItem(PKCE_KEY)); } catch { /* ignore */ }
+    localStorage.removeItem(PKCE_KEY);
+    if (!pk || pk.state !== state) throw new Error("réponse invalide, réessaie");
+    const d = await tokenRequest({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        code_verifier: pk.verifier
+    });
+    writeAuth({ access: d.access_token, refresh: d.refresh_token, expiresAt: Date.now() + d.expires_in * 1000 });
+}
+
+/* ------------------------------
+   PROGRESSION
+--------------------------------*/
+function remaining() {
+    return sync ? allTracks.filter(t => !sync.has(t.id)) : allTracks;
 }
 
 /**
- * Essaie de restaurer la progression pour une playlist donnée.
- * @param {string} playlistId
- * @param {Array} freshTracks - liste complète provenant de Spotify
- * @returns {{tracks: Array, remainingTracks: Array|null}}
+ * Récupère la progression de l'ancienne version (gardée sur ce téléphone seulement) :
+ * les titres absents de la liste des « restants » étaient ceux déjà validés.
+ * L'ancienne sauvegarde est conservée en copie de secours.
  */
-function restoreProgressForPlaylist(playlistId, freshTracks) {
-    const emptyResult = { tracks: freshTracks, remainingTracks: null };
-    try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return emptyResult;
-
-        const state = JSON.parse(raw);
-        if (!state || state.playlistId !== playlistId || !Array.isArray(state.remainingTrackIds)) {
-            return emptyResult;
-        }
-
-        const trackMap = new Map(freshTracks.map(t => [t.id, t]));
-        const remaining = [];
-        for (const id of state.remainingTrackIds) {
-            const t = trackMap.get(id);
-            if (t) remaining.push(t);
-        }
-
-        if (!remaining.length) {
-            return emptyResult;
-        }
-
-        if (state.playlistName) {
-            currentPlaylistName = state.playlistName;
-        }
-
-        return { tracks: freshTracks, remainingTracks: remaining };
-    } catch (e) {
-        console.warn("Impossible de restaurer la progression", e);
-        return emptyResult;
-    }
+function migrateOldProgress(playlistId, tracks) {
+    const raw = localStorage.getItem(OLD_PROGRESS_KEY);
+    if (!raw || !tracks.length) return;
+    let st;
+    try { st = JSON.parse(raw); } catch { return; }
+    if (!st || st.playlistId !== playlistId || !Array.isArray(st.remainingTrackIds) || !st.remainingTrackIds.length) return;
+    const left = new Set(st.remainingTrackIds);
+    if (!tracks.some(t => left.has(t.id))) return; // ne correspond plus à la playlist : on ne touche à rien
+    let n = 0;
+    for (const t of tracks) if (!left.has(t.id) && sync.add(t.id)) n++;
+    localStorage.setItem(OLD_PROGRESS_KEY + "_backup", raw);
+    localStorage.removeItem(OLD_PROGRESS_KEY);
+    if (n) toast(`✓ ${n} titres déjà trouvés récupérés et sauvegardés dans ton Spotify`, 6000);
 }
 
 /* ------------------------------
    RENDER
 --------------------------------*/
 function updatePlayButton() {
-    if (!allTracks.length) {
+    if (!allTracks.length || !currentTrack) {
         btnPlayTgl.style.visibility = "hidden";
         return;
     }
@@ -399,18 +515,61 @@ function updatePlayButton() {
     btnPlayTgl.textContent = isPlaying ? "⏸" : "▶️";
 }
 
+function hideButtons() {
+    btnShow.style.display = "none";
+    btnOK.style.display   = "none";
+    btnKO.style.display   = "none";
+}
+
+function renderSync() {
+    if (!sync) { syncEl.textContent = ""; return; }
+    const st = sync.status();
+    const n = st.count, p = st.pending;
+    syncEl.className = "sync-status " + st.state;
+    syncEl.textContent = {
+        loading: "⏳ Lecture de ta sauvegarde…",
+        pending: `⏳ Sauvegarde en cours… (${p})`,
+        synced: `☁️ Progression sauvegardée dans ton Spotify (${n} titre${n > 1 ? "s" : ""} maîtrisé${n > 1 ? "s" : ""})`,
+        offline: `⚠️ Pas de connexion : ${p} titre${p > 1 ? "s" : ""} gardé${p > 1 ? "s" : ""} sur le téléphone, envoi automatique dès que possible`,
+        scope: "⚠️ Touche ici pour te reconnecter et sauvegarder ta progression"
+    }[st.state] || "";
+}
+
 function render() {
-    progressEl.textContent = `Restants : ${remainingTracks.length} / ${allTracks.length}`;
+    renderSync();
     updatePlayButton();
 
+    if (loadingMsg) {
+        progressEl.textContent = "";
+        trackArea.innerHTML = `<div style="color:#9ca3af;">${esc(loadingMsg)}</div>`;
+        hideButtons();
+        return;
+    }
+    if (errorMsg) {
+        progressEl.textContent = "";
+        trackArea.innerHTML = `<div class="emoji">😕</div><div class="done-message">${esc(errorMsg)}</div>`;
+        hideButtons();
+        return;
+    }
     if (!allTracks.length) {
+        progressEl.textContent = "";
         trackArea.innerHTML = `
             <div style="font-size:1.2rem;font-weight:600;">Aucune playlist chargée</div>
             <div style="margin-top:4px;color:#9ca3af;">Sélectionne une playlist en haut.</div>
         `;
-        btnShow.style.display = "none";
-        btnOK.style.display   = "none";
-        btnKO.style.display   = "none";
+        hideButtons();
+        return;
+    }
+
+    const rem = remaining();
+    progressEl.textContent = `Restants : ${rem.length} / ${allTracks.length}`;
+
+    if (!rem.length) {
+        trackArea.innerHTML = `
+            <div class="emoji">🎉</div>
+            <div class="done-message">Tu connais toute la playlist !</div>
+        `;
+        hideButtons();
         return;
     }
 
@@ -433,8 +592,8 @@ function render() {
 
         trackArea.innerHTML = `
             <div style="font-size:1rem;color:#9ca3af;">Réponse :</div>
-            <div class="track-title">${currentTrack.title}</div>
-            <div class="track-artist">${currentTrack.artist}</div>
+            <div class="track-title">${esc(currentTrack.title)}</div>
+            <div class="track-artist">${esc(currentTrack.artist)}</div>
         `;
     }
 }
@@ -442,48 +601,18 @@ function render() {
 /* ------------------------------
    BLIND TEST LOGIC
 --------------------------------*/
-function initGame(tracks, name, remainingOverride) {
-    allTracks = tracks || [];
-    currentPlaylistName = name || "Playlist Spotify";
-
-    if (Array.isArray(remainingOverride) && remainingOverride.length > 0) {
-        remainingTracks = [...remainingOverride];
-    } else {
-        remainingTracks = [...allTracks];
-    }
-
-    showAnswer = false;
-    isPlaying = false;
-
-    if (remainingTracks.length > 0) {
-        pickRandomTrack();
-    } else {
-        currentTrack = null;
-        render();
-    }
-
-    saveProgress();
-}
-
 function pickRandomTrack() {
-    if (!remainingTracks.length) {
-        isPlaying = false;
-        updatePlayButton();
-        progressEl.textContent = `Restants : 0 / ${allTracks.length}`;
-        trackArea.innerHTML = `
-            <div class="emoji">🎉</div>
-            <div class="done-message">Tu connais toute la playlist !</div>
-        `;
-        btnShow.style.display = "none";
-        btnOK.style.display   = "none";
-        btnKO.style.display   = "none";
-        saveProgress();
+    const rem = remaining();
+    showAnswer = false;
+    if (!rem.length) {
+        currentTrack = null;
+        pausePlayback();
+        render();
         return;
     }
-
-    const idx = Math.floor(Math.random() * remainingTracks.length);
-    currentTrack = remainingTracks[idx];
-    showAnswer = false;
+    // jamais deux fois le même titre d'affilée
+    const pool = rem.length > 1 && currentTrack ? rem.filter(t => t.id !== currentTrack.id) : rem;
+    currentTrack = pool[Math.floor(Math.random() * pool.length)];
     playCurrentTrack();
     render();
 }
@@ -492,36 +621,19 @@ function pickRandomTrack() {
    SPOTIFY PLAYBACK
 --------------------------------*/
 async function makeThisDeviceActive() {
-    if (!spotifyDeviceId || !accessToken) return;
+    if (!spotifyDeviceId) return;
     try {
-        await fetch("https://api.spotify.com/v1/me/player", {
-            method: "PUT",
-            headers: {
-                "Authorization": "Bearer " + accessToken,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ device_ids: [spotifyDeviceId], play: false })
-        });
+        await api("PUT", "/me/player", { device_ids: [spotifyDeviceId], play: false });
     } catch (e) {
         console.error("Erreur activation device:", e);
     }
 }
 
 async function playCurrentTrack() {
-    if (!spotifyDeviceId || !currentTrack || !accessToken) return;
-
+    if (!spotifyDeviceId || !currentTrack) return;
     try {
         await makeThisDeviceActive();
-
-        await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${spotifyDeviceId}`, {
-            method: "PUT",
-            headers: {
-                "Authorization": "Bearer " + accessToken,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ uris: [currentTrack.uri] })
-        });
-
+        await api("PUT", `/me/player/play?device_id=${spotifyDeviceId}`, { uris: [currentTrack.uri] });
         isPlaying = true;
         updatePlayButton();
     } catch (e) {
@@ -529,22 +641,20 @@ async function playCurrentTrack() {
     }
 }
 
-async function togglePlayPause() {
-    if (!spotifyDeviceId || !accessToken || !allTracks.length) return;
+function pausePlayback() {
+    if (isPlaying && spotifyDeviceId) api("PUT", `/me/player/pause?device_id=${spotifyDeviceId}`).catch(() => {});
+    isPlaying = false;
+}
 
+async function togglePlayPause() {
+    if (!spotifyDeviceId || !currentTrack) return;
     try {
         if (isPlaying) {
-            await fetch(`https://api.spotify.com/v1/me/player/pause?device_id=${spotifyDeviceId}`, {
-                method: "PUT",
-                headers: { "Authorization": "Bearer " + accessToken }
-            });
+            await api("PUT", `/me/player/pause?device_id=${spotifyDeviceId}`);
             isPlaying = false;
         } else {
             await makeThisDeviceActive();
-            await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${spotifyDeviceId}`, {
-                method: "PUT",
-                headers: { "Authorization": "Bearer " + accessToken }
-            });
+            await api("PUT", `/me/player/play?device_id=${spotifyDeviceId}`);
             isPlaying = true;
         }
         updatePlayButton();
@@ -554,113 +664,91 @@ async function togglePlayPause() {
 }
 
 /* ------------------------------
-   SPOTIFY AUTH
---------------------------------*/
-async function loginSpotify() {
-    const verifier  = generateRandomString(64);
-    const challenge = base64encode(await sha256(verifier));
-    localStorage.setItem("spotify_verifier", verifier);
-
-    const params = new URLSearchParams({
-        response_type: "code",
-        client_id: clientId,
-        redirect_uri: redirectUri,
-        code_challenge_method: "S256",
-        code_challenge: challenge,
-        scope: spotifyScopes
-    });
-
-    window.location.href =
-        "https://accounts.spotify.com/authorize?" + params.toString();
-}
-
-async function exchangeToken(code) {
-    const verifier = localStorage.getItem("spotify_verifier");
-    if (!verifier) return;
-
-    const body = new URLSearchParams({
-        client_id: clientId,
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirectUri,
-        code_verifier: verifier
-    });
-
-    const resp = await fetch("https://accounts.spotify.com/api/token", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body
-    });
-
-    const data = await resp.json();
-    if (data.access_token) {
-        saveToken(data.access_token, data.expires_in);
-    } else {
-        console.error("Erreur token:", data);
-    }
-}
-
-/* ------------------------------
    CHARGEMENT PLAYLISTS / TRACKS
 --------------------------------*/
 async function loadPlaylists() {
     const res = [];
-    let url = "https://api.spotify.com/v1/me/playlists?limit=50";
-
+    let url = "/me/playlists?limit=50";
     while (url) {
-        const r = await fetch(url, { headers: { "Authorization": "Bearer " + accessToken } });
-        const j = await r.json();
-        res.push(...(j.items || []));
-        url = j.next;
+        const j = await api("GET", url);
+        res.push(...(j?.items || []).filter(Boolean));
+        url = j?.next || null;
     }
     return res;
 }
 
-async function loadTracks(playlistId, playlistLabel) {
-    let items = [];
-    let url = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
-
-    while (url) {
-        const r = await fetch(url, { headers: { "Authorization": "Bearer " + accessToken } });
-        const j = await r.json();
-        items.push(...(j.items || []));
-        url = j.next;
+/** Tous les titres jouables d'une playlist (format Spotify 2026 : /items et "item"). */
+async function fetchTracks(playlistId) {
+    const run = async withMarket => {
+        const out = [];
+        const seen = new Set();
+        let url = `/playlists/${playlistId}/items?limit=100&additional_types=track${withMarket ? "&market=from_token" : ""}`;
+        while (url) {
+            const j = await api("GET", url);
+            for (const e of j?.items || []) {
+                const t = e?.item ?? e?.track;
+                if (!t || e.is_local || !t.id || (t.type && t.type !== "track")) continue;
+                if (t.is_playable === false || !t.artists?.length || seen.has(t.id)) continue;
+                seen.add(t.id);
+                out.push({ id: t.id, uri: t.uri, title: t.name, artist: t.artists[0].name });
+            }
+            url = j?.next || null;
+        }
+        return out;
+    };
+    try {
+        return await run(true);
+    } catch (e) {
+        if (e.status === 400) return run(false);
+        throw e;
     }
+}
 
-    const tracks = items
-        .map(x => x.track)
-        .filter(x => x && x.id && x.artists?.length)
-        .map(x => ({
-            id: x.id,
-            uri: x.uri,
-            title: x.name,
-            artist: x.artists[0].name
-        }));
-
-    currentPlaylistId = playlistId;
-
-    const restored = restoreProgressForPlaylist(playlistId, tracks);
-
-    initGame(restored.tracks, playlistLabel, restored.remainingTracks);
+async function loadTracks(playlistId, playlistName) {
+    if (loadingMsg) return;
+    loadingMsg = `Chargement de « ${playlistName} »…`;
+    errorMsg = "";
     render();
+    try {
+        const tracks = await fetchTracks(playlistId);
+        await sync.ready; // la sauvegarde est lue avant de choisir un titre
+        allTracks = tracks;
+        currentPlaylistId = playlistId;
+        currentPlaylistName = playlistName;
+        currentTrack = null;
+        localStorage.setItem(LAST_KEY, playlistId);
+        sync.setLast(playlistId);
+        migrateOldProgress(playlistId, tracks);
+        loadingMsg = "";
+        if (!tracks.length) errorMsg = "Aucun titre jouable dans cette playlist.";
+        pickRandomTrack();
+    } catch (e) {
+        loadingMsg = "";
+        errorMsg = e.authLost ? "Connexion Spotify à refaire (bouton en haut)."
+            : (e.status === 403 || e.status === 404) ? "Spotify ne donne pas accès au contenu de cette playlist."
+            : `Chargement impossible (${e.message}). Ta progression n'est pas touchée : réessaie.`;
+        render();
+    }
 }
 
 /* ------------------------------
    WEB PLAYBACK SDK
 --------------------------------*/
 function initPlayer() {
-    if (!window.Spotify || spotifyPlayer) return;
+    if (!window.Spotify || spotifyPlayer || !auth) return;
 
     spotifyPlayer = new Spotify.Player({
         name: "BlindTrainer Player",
-        getOAuthToken: cb => cb(accessToken),
+        getOAuthToken: cb => { getToken().then(cb).catch(() => {}); },
         volume: 0.5
     });
 
     spotifyPlayer.addListener("ready", ({ device_id }) => {
         spotifyDeviceId = device_id;
         renderSpotifyArea();
+        if (currentTrack && !showAnswer) playCurrentTrack();
     });
+    spotifyPlayer.addListener("not_ready", () => { spotifyDeviceId = null; renderSpotifyArea(); });
 
     spotifyPlayer.addListener("initialization_error", e => console.error(e));
     spotifyPlayer.addListener("authentication_error", e => console.error(e));
@@ -671,7 +759,7 @@ function initPlayer() {
 }
 
 window.onSpotifyWebPlaybackSDKReady = () => {
-    if (accessToken) initPlayer();
+    if (auth && spotifyUser) initPlayer();
 };
 
 /* ------------------------------
@@ -682,7 +770,7 @@ function renderSpotifyArea() {
     const actions = document.getElementById("spotify-actions");
     actions.innerHTML = "";
 
-    if (!accessToken) {
+    if (!auth) {
         status.textContent = "Non connecté à Spotify";
         const b = document.createElement("button");
         b.textContent = "Connexion Spotify";
@@ -693,6 +781,11 @@ function renderSpotifyArea() {
         return;
     }
 
+    if (spotifyError) {
+        status.textContent = spotifyError;
+        return;
+    }
+
     const userName = spotifyUser?.display_name || "Utilisateur Spotify";
     status.textContent =
         spotifyDeviceId
@@ -700,7 +793,7 @@ function renderSpotifyArea() {
             : `Connecté en tant que ${userName} • Initialisation du player…`;
 
     if (!spotifyPlaylists || !spotifyPlaylists.length) {
-        actions.textContent = "Chargement des playlists…";
+        actions.textContent = spotifyUser ? "Aucune playlist." : "Chargement des playlists…";
         return;
     }
 
@@ -711,23 +804,25 @@ function renderSpotifyArea() {
     spotifyPlaylists.forEach(p => {
         const opt = document.createElement("option");
         opt.value = p.id;
-        opt.textContent = `${p.name} (${p.tracks.total})`;
+        const total = p.items?.total ?? p.tracks?.total;
+        opt.textContent = total != null ? `${p.name} (${total})` : p.name;
         select.appendChild(opt);
     });
 
-    // Si on a une playlist mémorisée et qu’elle existe dans la liste, la sélectionner
-    if (lastSavedPlaylistId &&
-        spotifyPlaylists.some(p => p.id === lastSavedPlaylistId)) {
-        select.value = lastSavedPlaylistId;
-    }
+    // Pré-sélectionne la dernière playlist jouée, sur le téléphone OU sur le PC.
+    let oldId = null;
+    try { oldId = JSON.parse(localStorage.getItem(OLD_PROGRESS_KEY))?.playlistId; } catch { /* ignore */ }
+    const last = [currentPlaylistId, sync?.getLast(), localStorage.getItem(LAST_KEY), oldId]
+        .find(id => id && spotifyPlaylists.some(p => p.id === id));
+    if (last) select.value = last;
 
     const btn = document.createElement("button");
     btn.className = "btn-icon";
     btn.textContent = "▶";
     btn.title = "Charger la playlist";
     btn.onclick = () => {
-        const opt = select.options[select.selectedIndex];
-        loadTracks(opt.value, opt.text);
+        const p = spotifyPlaylists.find(x => x.id === select.value);
+        if (p) loadTracks(p.id, p.name);
     };
 
     row.appendChild(select);
@@ -739,28 +834,34 @@ function renderSpotifyArea() {
    BOOTSTRAP
 --------------------------------*/
 (async function start() {
-    // récupère juste l'ID de la dernière playlist avant d'afficher l'UI
-    loadLastProgressMeta();
-
-    loadToken();
+    // anciennes clés de connexion (jeton d'une heure, sans renouvellement)
+    ["spotify_access_token", "spotify_exp", "spotify_verifier"].forEach(k => localStorage.removeItem(k));
 
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code");
-    if (!accessToken && code) {
-        await exchangeToken(code);
+    if (code || params.get("error")) {
+        try {
+            if (code) await exchangeToken(code, params.get("state"));
+        } catch (e) {
+            toast("Connexion Spotify : " + e.message);
+        }
         window.history.replaceState({}, document.title, redirectUri);
     }
 
-    loadToken();
+    renderSpotifyArea();
+    render();
 
-    if (accessToken) {
-        const rMe = await fetch("https://api.spotify.com/v1/me", {
-            headers: { "Authorization": "Bearer " + accessToken }
-        });
-        spotifyUser = await rMe.json();
-
-        spotifyPlaylists = await loadPlaylists();
-        initPlayer();
+    if (auth) {
+        try {
+            spotifyUser = await api("GET", "/me");
+            const all = await loadPlaylists();
+            sync = BTSync.create({ api, userId: spotifyUser.id, onChange: render });
+            sync.start(all);
+            spotifyPlaylists = all.filter(p => !BTSync.isMastered(p));
+            initPlayer();
+        } catch (e) {
+            if (!e.authLost) spotifyError = `Spotify ne répond pas (${e.message}). Recharge la page.`;
+        }
     }
 
     renderSpotifyArea();
@@ -777,21 +878,31 @@ btnShow.onclick = () => {
 
 btnOK.onclick = () => {
     if (!currentTrack) return;
-    remainingTracks = remainingTracks.filter(t => t.id !== currentTrack.id);
+    sync.add(currentTrack.id);  // noté sur le téléphone tout de suite, envoyé à Spotify dès que possible
     pickRandomTrack();
-    saveProgress();
 };
 
 btnKO.onclick = () => {
     if (!currentTrack) return;
     pickRandomTrack();
-    // remainingTracks ne change pas, pas besoin de saveProgress
 };
 
 btnPlayTgl.onclick = togglePlayPause;
 
+syncEl.onclick = () => {
+    if (sync?.status().state === "scope") loginSpotify();
+};
+
 btnReset.onclick = () => {
-    initGame(allTracks, currentPlaylistName);
+    if (!allTracks.length || !sync) return;
+    const done = allTracks.filter(t => sync.has(t.id)).length;
+    if (!done) {
+        toast("Rien à remettre à zéro : aucun titre trouvé dans cette playlist.");
+        return;
+    }
+    if (!confirm(`Remettre « ${currentPlaylistName} » à zéro ?\n\nLes ${done} titres déjà trouvés redeviendront « à trouver » (sur le PC aussi).`)) return;
+    sync.removeMany(allTracks.map(t => t.id));
+    pickRandomTrack();
 };
 </script>
 </body>
